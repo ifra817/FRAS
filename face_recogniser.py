@@ -8,6 +8,8 @@ from utils.capture_utils import (
     generate_face_embeddings, release_camera
 )
 from utils.storage_utils import get_all_users, get_all_embeddings_for_user, mark_attendance
+from utils.audit_logger import log_security_event
+import winsound
 
 def load_known_faces():
     """Load ALL embeddings for each user (including all 3 angles)"""
@@ -46,12 +48,14 @@ def mark_attendance_workflow():
     known_users = load_known_faces()
     if not known_users:
         print("⚠️ System Alert: No registered students found in database.")
+        log_security_event("ATTENDANCE_MARK", status="FAILED", details="No registered users")
         return
 
     try:
         capture = open_camera()
     except Exception as e:
         print(f"❌ Camera Error: {e}")
+        log_security_event("ATTENDANCE_MARK", status="ERROR", details=str(e))
         return
 
     print("\n🎥 Scanning... Look directly into the lens. Press 'q' to abort.")
@@ -125,6 +129,14 @@ def mark_attendance_workflow():
                     
                     print(f"\n\n🎉 Welcome {best_user['name']} ({best_user['reg_no']})!")
                     print(f"⏱️ Attendance logged at: {current_time}")
+                    print(f"📊 Match confidence: {(1 - best_distance) * 100:.1f}%")
+                    
+                    # Plays the pleasant Windows "Information" / "Asterisk" chime
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                    
+                    # FIX: Use best_user['id'] instead of id (which is a builtin function)
+                    log_security_event("ATTENDANCE_MARK", user_id=best_user['id'], status="SUCCESS")
+                    
                     attendance_marked = True
                     break
 
@@ -144,6 +156,7 @@ def mark_attendance_workflow():
 
         if cv2.waitKey(1) & 0xFF == ord('q'):
             print("\n❌ Scan session terminated by user.")
+            log_security_event("ATTENDANCE_MARK", status="CANCELLED", details="User terminated scan")
             break
 
     release_camera(capture)
@@ -153,7 +166,10 @@ def mark_attendance_workflow():
         print("\n\n🛑 " + "═"*45)
         print("🛑 SECURITY TIMEOUT: IDENTITY UNVERIFIED")
         print("🛑 Could not establish biometric match.")
+        # Beep at 1000 Hz frequency for 300 milliseconds
+        winsound.Beep(1000, 300)
         print("═"*45)
+        log_security_event("ATTENDANCE_MARK", status="TIMEOUT", details="No match found within timeout")
 
 
 if __name__ == '__main__':
