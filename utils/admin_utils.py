@@ -57,3 +57,7 @@ def export_attendance_csv(filename='attendance.csv'):
         writer.writerow(['ID', 'User ID', 'Timestamp'])
         for log in logs:
             writer.writerow(log)
+
+if __name__ == '__main__':
+    create_admin_account('admin', 'admin')
+    

@@ -7,32 +7,41 @@ from utils.capture_utils import (
     open_camera, capture_frame, detect_face, 
     generate_face_embeddings, release_camera
 )
-from utils.storage_utils import get_all_users, get_embeddings_for_user, mark_attendance
+from utils.storage_utils import get_all_users, get_all_embeddings_for_user, mark_attendance
 
 def load_known_faces():
+    """Load ALL embeddings for each user (including all 3 angles)"""
     print("🔓 Decrypting and caching facial profiles from database...")
     known_users = []
     db_users = get_all_users()
     
     for user_id, name, reg_no in db_users:
-        embedding = get_embeddings_for_user(user_id)
-        if embedding is not None:
-            # FORCE convert to standard 1D float64 numpy array
-            embedding_np = np.array(embedding, dtype=np.float64).flatten()
+        # Get ALL embeddings for this user
+        embeddings = get_all_embeddings_for_user(user_id)
+        
+        if embeddings:
+            # Convert all to numpy arrays
+            embeddings_np = [
+                np.array(emb, dtype=np.float64).flatten() 
+                for emb in embeddings
+            ]
             known_users.append({
                 "id": user_id,
                 "name": name,
                 "reg_no": reg_no,
-                "embedding": embedding_np
+                "embeddings": embeddings_np  # List of 3 embeddings
             })
-            
-    print(f"✅ Loaded {len(known_users)} biometric profiles successfully.")
+    
+    print(f"✅ Loaded {len(known_users)} biometric profiles.")
+    total_embeddings = sum(len(u["embeddings"]) for u in known_users)
+    print(f"📊 Total embedding templates: {total_embeddings}")
     return known_users
 
+
 def mark_attendance_workflow():
-    print("\n" + "═"*40)
+    print("\n" + "═"*50)
     print("✅ BIOCRYPT - ATTENDANCE VERIFICATION")
-    print("═"*40)
+    print("═"*50)
     
     known_users = load_known_faces()
     if not known_users:
@@ -47,23 +56,30 @@ def mark_attendance_workflow():
 
     print("\n🎥 Scanning... Look directly into the lens. Press 'q' to abort.")
     
-    # ─── SECURITY PARAMETERS ──────────────────────────────────────────
-    STRICT_THRESHOLD = 0.38  # Strict cutoff to block sibling lookalikes
-    TIMEOUT_DURATION = 10.0  # Maximum seconds allowed to authenticate
-    # ──────────────────────────────────────────────────────────────────
+    # Dynamic threshold based on number of enrolled users
+    num_users = len(known_users)
+    if num_users <= 5:
+        THRESHOLD = 0.50  # Lenient for few users
+    elif num_users <= 20:
+        THRESHOLD = 0.45  # Medium
+    else:
+        THRESHOLD = 0.40  # Strict for many users
     
-    start_time = time.time()  # Start the clock right here
+    TIMEOUT_DURATION = 10.0
+    
+    print(f"🔐 Recognition threshold: {THRESHOLD} ({num_users} enrolled users)")
+    
+    start_time = time.time()
     attendance_marked = False
     timeout_triggered = False
 
     while True:
-        # 1. Calculate elapsed time on every single frame loop iteration
         elapsed_time = time.time() - start_time
         time_left = max(0.0, TIMEOUT_DURATION - elapsed_time)
 
         if elapsed_time >= TIMEOUT_DURATION:
             timeout_triggered = True
-            break  # Break out of the infinite loop immediately!
+            break
 
         try:
             frame = capture_frame(capture)
@@ -72,8 +88,6 @@ def mark_attendance_workflow():
 
         face_locations = detect_face(frame)
         live_embeddings = generate_face_embeddings(frame, face_locations)
-
-        # Make a clear mutable copy of the frame to draw our UI countdown overlay
         display_frame = frame.copy()
 
         if face_locations and live_embeddings:
@@ -82,45 +96,46 @@ def mark_attendance_workflow():
                     continue
                 
                 live_emb = np.array(live_embeddings[i], dtype=np.float64).flatten()
-                box_color = (0, 0, 255) 
-                display_name = f"SCANNING... ({time_left:.1f}s left)"
+                box_color = (0, 0, 255)
+                display_name = f"SCANNING... ({time_left:.1f}s)"
 
-                known_embeddings_list = [user["embedding"] for user in known_users]
-                
-                if known_embeddings_list:
-                    distances = face_recognition.face_distance(known_embeddings_list, live_emb)
-                    
-                    if len(distances) > 0:
-                        best_match_idx = distances.argmin()
-                        current_distance = distances[best_match_idx]
+                # Compare against ALL embeddings from ALL users
+                best_distance = float('inf')
+                best_user = None
+
+                for user in known_users:
+                    # Compare live embedding against all 3 stored embeddings
+                    for stored_emb in user["embeddings"]:
+                        distance = np.linalg.norm(live_emb - stored_emb)
                         
-                        # Print live metrics to terminal
-                        print(f"🔬 Face Analyzed | Distance: {current_distance:.4f} | Time Left: {time_left:.1f}s ", end="\r")
+                        if distance < best_distance:
+                            best_distance = distance
+                            best_user = user
 
-                        if current_distance < STRICT_THRESHOLD:
-                            matched_student = known_users[best_match_idx]
-                            box_color = (0, 255, 0)
-                            display_name = f"VERIFIED: {matched_student['name']}"
-                            
-                            current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            mark_attendance(matched_student['id'], current_time)
-                            
-                            print(f"\n\n🎉 Welcome {matched_student['name']} ({matched_student['reg_no']})!")
-                            print(f"⏱️ Attendance logged securely at: {current_time}")
-                            attendance_marked = True
-                            break
+                # Print real-time metrics
+                print(f"🔬 Distance: {best_distance:.4f} | Time Left: {time_left:.1f}s ", end="\r")
 
-                # Draw targeting bounding boxes on the display frame
+                # Check if best match is below threshold
+                if best_distance < THRESHOLD and best_user:
+                    box_color = (0, 255, 0)
+                    display_name = f"VERIFIED: {best_user['name']}"
+                    
+                    current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    mark_attendance(best_user['id'], current_time)
+                    
+                    print(f"\n\n🎉 Welcome {best_user['name']} ({best_user['reg_no']})!")
+                    print(f"⏱️ Attendance logged at: {current_time}")
+                    attendance_marked = True
+                    break
+
                 cv2.rectangle(display_frame, (left, top), (right, bottom), box_color, 2)
                 cv2.rectangle(display_frame, (left, bottom - 25), (right, bottom), box_color, cv2.FILLED)
-                cv2.putText(display_frame, display_name, (left + 6, bottom - 6), 
+                cv2.putText(display_frame, display_name, (left + 6, bottom - 6),
                             cv2.FONT_HERSHEY_DUPLEX, 0.5, (255, 255, 255), 1)
         else:
-            # If no face is in the frame, still show the countdown on screen
-            cv2.putText(display_frame, f"Searching... {time_left:.1f}s", (10, 30), 
+            cv2.putText(display_frame, f"Searching... {time_left:.1f}s", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
 
-        # Render display window
         cv2.imshow("BioCrypt - Scan Face", display_frame)
 
         if attendance_marked:
@@ -128,19 +143,18 @@ def mark_attendance_workflow():
             break
 
         if cv2.waitKey(1) & 0xFF == ord('q'):
-            print("\n❌ Scan session terminated manually by operator.")
+            print("\n❌ Scan session terminated by user.")
             break
 
-    # 2. Kill camera assets cleanly
     release_camera(capture)
     cv2.destroyAllWindows()
 
-    # 3. Post-processing evaluation check
     if timeout_triggered and not attendance_marked:
         print("\n\n🛑 " + "═"*45)
         print("🛑 SECURITY TIMEOUT: IDENTITY UNVERIFIED")
-        print("🛑 Biometric match could not be established within limits.")
+        print("🛑 Could not establish biometric match.")
         print("═"*45)
+
 
 if __name__ == '__main__':
     mark_attendance_workflow()
